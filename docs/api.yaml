@@ -1,0 +1,1316 @@
+openapi: 3.0.3
+info:
+  title: Mosavi Call Service API
+  version: "0.1.0-draft"
+  description: |
+    HTTP contract of the Mosavi call service (1v1 + group). Architecture: see
+    [architecture.md](./architecture.md); response codes: [response-codes.md](./response-codes.md);
+    downlink events and push payloads: [push-events.md](./push-events.md).
+    Media is carried by Stream (getstream.io); this service never relays media.
+
+    ## Design principles
+
+    - Resource-oriented REST, and URIs contain no verbs (sub-operations such as `/calls/{callId}/accept` are state transition actions, following the existing shape of the group / channel services)
+    - **The HTTP status is always 200**, and business success or failure is told by the `code` in the body (the platform contract)
+      - `code = 0` -> success, and `data` is the business data
+      - `code != 0` -> business error; when the server has located the call, `data` returns `callId + state + stateVersion`, otherwise it is `null`
+    - **HTTP 5xx appears only on transport / gateway faults**, and the business layer never returns 5xx on its own
+    - **Uniform response envelope** `{ code, msg, data }` (the same as the `CommonResponse` of the group / channel services)
+    - Field names are uniformly **camelCase**; time fields are always **13-digit millisecond Unix timestamps** (`int64`)
+    - Every request is authenticated (the pubkey triple)
+    - **The long-lived connection is downlink only**: this contract is the only uplink entry of all business commands, and WS has no uplink command
+
+    ## Business conventions
+
+    - `callId`: a server-generated **UUIDv4**, **used both as the Stream call id and as the CallKit `uuid`, never reused**; the client does not send it and it is returned by the create response
+    - `pubkey`: the user public key (64-character HEX), replacing the traditional `userId`
+    - **Credentials (`roomUrl` + `token`) appear only in successful write responses** and never in downlink events or the active snapshot; the `token` is a call token **signed locally** by the server (the provider REST is not called, so there is no transient credential-issuing error code) and is valid for at most the room lifetime
+    - **The business state machine lives only on the server**: terminal states, timeouts and timers are all decided by the server, and the client neither uploads an `endReason` nor decides terminal states itself
+    - The media side (joining, member list, remote tracks, leaving) is always determined by the Stream SDK callbacks and is not expressed by this contract
+    - **Downlink events are not part of this contract**: the downlink events (incoming call / stop ringing / group invitation / group banner / and so on) are delivered through Switchboard and Push (iOS VoIP push, Android FCM high priority); the contract is in [push-events.md](./push-events.md)
+    - **The number `[API-004]` is vacant**: the former "join group call" endpoint was merged into [API-002] and the numbers are not renumbered; the other documents cross-reference by number,
+      and renumbering would scramble all those references, while leaving one number empty costs far less
+    - **The Stream webhook entry `POST /hooks/stream` is not part of the client contract** and is not defined in this file: it is an exception because of the external delivery protocol and expresses the receipt result with HTTP 200 / 503
+
+    ## Room lifecycle and the server fallback check points
+
+    The maximum duration of the Stream call is **set once at room creation to the maximum call duration** (1v1 2h / group 4h) and is not rewritten afterwards: it is the hard upper bound of how long the room can live
+    and guarantees the room eventually disappears even if the server as a whole fails.
+
+    A call that dies halfway does not wait for this upper bound: the **server** checks stage by stage against the deadlines in the table below, and when it decides the call did not advance on time it converges to a terminal state and closes the room early through the
+    room deletion task. This table consists of the server's own check points and is not a room attribute to be synchronized to the provider:
+
+    | Check point (1v1) | Deadline | If it does not happen on time |
+    | - | - | - |
+    | The caller's first join after `POST /calls` | caller credentials issued (room ready) + 20s | `FAILED (first_join_timeout)`, room deleted |
+    | The callee answers after the caller has joined the room | the caller joins the room and the call is activated to `RINGING` + 45s | `MISSED (timeout)`, room deleted |
+    | The callee joins the room after `POST /accept` | accept + 20s | `FAILED (join_timeout)`, room deleted |
+    | After both have joined the room | the `roomExpAt` upper bound | `ENDED (room_expired)`, room deleted |
+
+    **The responses of `POST /calls` and `POST /accept` do not send `roomExpAt`**: it is a product upper bound and has no UI use before connection;
+    the deadline a client should care about in these two responses is `joinDeadlineAt` (how long it has left to join the room), and `POST /calls` additionally carries
+    `ringDeadlineAt` (the fallback deadline for the caller to wait for an answer; returned for a group call while it is still `CREATING`); a call will most likely converge by the table above long before the upper bound is reached.
+    When `roomExpAt` is needed it is obtained through the [API-007] active snapshot; the group `/accept` sends it separately (when a member joins the call
+    is already in progress and the duration display needs it).
+
+    ## Idempotency conventions
+
+    **The client sends no idempotency key.** The idempotency of write operations is always derived by the server from persisted business facts, and on a retry the client simply **resends the same request unchanged**.
+    Crash recovery and ordinary retries therefore take the same path: an idempotency key lives only in client process memory and is lost on a crash, so it could never support recovery anyway.
+
+    | Endpoint | Idempotency basis |
+    | - | - |
+    | `POST /calls` | 1v1 looks at `caller_device_id` + peer + state (self-collision reuse); group looks at the unique index of the active call of `groupId` |
+    | `POST /accept` | 1v1 looks at `accepted_device_id` (the winning device re-issues credentials when it resends within `joinDeadlineAt`); a repeated group join only re-issues credentials and does not count the member twice |
+    | `POST /end` | absorbed by the terminal state: calling again when already terminal changes no fact |
+    | `POST /invite` | members already in the room or with an unexpired invitation are not rung again |
+    | `POST /joined-hint` | naturally idempotent (it only triggers verification and does not change state) |
+    | `POST /ring-status` | a set recorded per device: repeated reports give the same result (recorded only, no state change) |
+
+    - **Undetermined result** (`CALL_CREATING` / `GROUP_CALL_CREATING`): the **original device** resends the same request to continue (the interval is up to the client, a few hundred milliseconds is suggested);
+      a resend from another device is judged to be a new initiation.
+    - The eligibility to resend credentials is derived from persisted identity facts on the server (the answering side looks at `accepted_device_id`, the dialling side at `caller_device_id`),
+      see the descriptions of `/accept` and `/calls`. **It covers only a short resend after a lost response and is not a crash recovery channel**:
+      a 1v1 call that crashes after accepting is always treated as ended.
+
+    ## Global HTTP headers (required on every endpoint)
+
+    | Header | Type | Description |
+    | - | - | - |
+    | `Trace-Id` | UUID v4 | unique ID of each request chain |
+    | `Root-Trace-Id` | UUID v4 | unique ID of the client cold start (shared by all requests of this launch) |
+    | `Pubkey` | 64-character HEX | Nostr public key of the caller |
+    | `Timestamp` | int64 (milliseconds) | timestamp |
+    | `Sign` | string | request signature (verified by the gateway) |
+    | `User-Agent` | string | platform-uniform format |
+    | `Device-Id` | UUID v4 | unique device ID (used for multi-device answer arbitration and also one of the bases from which the server derives idempotency) |
+    | `Content-Type` | `application/json` | — |
+    | `x-content-ek` | string | **optional**; sending it enables encrypted transport, see below |
+
+    Authentication is expressed by the combination of the `Pubkey + Timestamp + Sign` triple (no Bearer Token / API Key is used).
+    **The user and the `deviceId` are always taken from the authentication context, and request body fields are not trusted.**
+
+    ## Encrypted transport
+
+    The client-facing endpoints (`/api/v1/*`) support transport encryption with an AES key wrapped by NIP-44 + an AES-encrypted body, using the same
+    implementation as the other Mosavi HTTP services (`Mosavi-Go-Common/encrypt`).
+
+    **Decided per request, not per endpoint**: a request carrying `x-content-ek` goes through encryption / decryption, and one without it goes in plaintext. The same endpoint
+    supports both kinds of clients, and no separate route group is needed for encryption.
+
+    - A write method (`POST` / `PUT` / `PATCH`) with a non-empty body: the request body is base64 ciphertext (any `Content-Type`,
+      the server handles it as JSON after decrypting), and the response is encrypted
+    - `GET`, and **write methods with an empty body** (POSTs that have no request body in the contract, such as `/accept` `/end`): only the response is encrypted
+      (`x-content-ek` must still be sent, as it is the declaration "I want encryption"; an empty body is not a decryption failure: a request with nothing to encrypt
+      has no ciphertext to begin with, and the server decides only by "decrypt when there is ciphertext")
+    - When the response is encrypted: `x-content-ek` is written back in the response header, the body is base64 ciphertext, and `Content-Type: text/plain`
+    - Decryption failure -> `code = 6409` (a **range shared across services**, not an 8xxx code of this service; the same as the other Mosavi services and the gateway),
+      and the response is a **plaintext** envelope, because the client could not decrypt anything at that point anyway
+    - Response encryption failure -> the handler's response is **never sent in plaintext**; a plaintext envelope with `code = 8501` and no `data`
+      is returned instead (the server key is checked at start-up, so this only happens for a `Pubkey` that is not a valid curve point)
+
+    **Encryption / decryption is attached only to the client-facing group**: `/hooks/stream` is an external delivery (the provider signs the plaintext with its own HMAC), and the same goes for `/health`.
+
+    > The client version is never consulted: "does the request carry the ek header" is the only switch, the same for every client.
+
+    ## Contract validation
+
+    Linting with `npx @redocly/cli lint` is expected to report only the following **intentional deviations**, which are consistent with the channel service contract; do not change the contract because of them:
+
+    - `operation-4xx-response`: the HTTP status of the business endpoints of this service is always `200`, and no 4xx response is defined (business failures are in the body `code`)
+
+    The `data` of `/end` and `/invite` uses `anyOf` instead of `oneOf`: on success the `data` of `/end` is always `{}`, while all fields of `BusinessErrorData`
+    are optional and `{}` holds for both, so the "exactly one match" of `oneOf` would always fail. Tell success from failure by `code`, not by the shape of `data`.
+
+  contact:
+    name: Mosavi Call Service
+
+servers:
+  - url: "https://api.example.com"
+    description: >-
+      Base URL of the call service; the full path looks like `https://api.example.com/api/v1/calls`.
+      Depending on the deployment, a gateway path prefix may precede `/api/v1`
+      (the configuration key `basic.PathPrefix` mounts all routes under a prefix when the service is reached directly by path).
+      The host name is specific to the deployment.
+      The Stream webhook `/hooks/stream` is not under this group (not a client-facing contract, see the last item of the business conventions above).
+
+tags:
+  - name: Calls
+    description: Call lifecycle (create / accept and join / end / join report)
+  - name: GroupCalls
+    description: Operations involving group calls (the group join branch of [API-002] / [API-005] in-call invitation)
+  - name: Sync
+    description: State synchronization (active snapshot, the foreground compensation entry; ring status report)
+  - name: Debug
+    description: Debug endpoint for client integration testing, registered only when `basic.Env = debug`, and not part of the business contract
+
+# Authentication is expressed by the combination of the three headers Pubkey + Timestamp + Sign, and no OpenAPI securityScheme is used.
+security: []
+
+paths:
+
+  /api/v1/calls:
+    parameters:
+      - $ref: '#/components/parameters/TraceId'
+      - $ref: '#/components/parameters/RootTraceId'
+      - $ref: '#/components/parameters/Pubkey'
+      - $ref: '#/components/parameters/Timestamp'
+      - $ref: '#/components/parameters/Sign'
+      - $ref: '#/components/parameters/DeviceId'
+    post:
+      summary: "[API-001] Create call"
+      description: |
+        Creates a 1v1 or group call. The conversation type is given explicitly by `chatType` in the request body; `conversationId` is the **peer pubkey** for 1v1
+        and the **`groupId`** for a group: both are 64-character hex and the server cannot tell them apart from the string itself, so `chatType` is required.
+        Related flows: dialling and connecting (1v1), group start and the first member joining (group); see [architecture.md](./architecture.md).
+
+        **Business notes**
+
+        - **1v1**: in one transaction the active slots of the caller and the callee are taken atomically (inserted in lexicographic order of pubkey, a fixed locking order that prevents deadlock on mutual dialling),
+          and only after success is the room created; then the caller credentials are issued and the call enters `CALLER_JOINING`. **The caller must join the room first and hold the place before the callee rings**.
+        - **Group**: the unique active call of a `groupId` is guaranteed by a partial unique index in the storage layer; on a conflict the existing call is read out and its credentials are returned,
+          and **this request's `invitees` are not merged into the existing call** (call [API-005] after joining). While still in `CREATING` the response also contains `joinDeadlineAt`.
+          The response no longer distinguishes "newly created" from "reused": the client can tell from `state` / `stateVersion`, and one more boolean would only add one more branch.
+          A group response also carries `members` (the room participants snapshot, with the same structure as [API-007]): on reuse it is "who is already in the call",
+          and for a new call it is **the initiator (`joining`, always first) + this request's invitee list (`already_ringing`)**.
+          Invitees who are busy (the unified criteria) are **not invited this time** (same as [API-005]); they are listed in `busyMembers` instead and each receives one
+          `EV-007`; the group call is still created and is not interrupted because some members did not join. **Even when all invited members are busy the call is still created**:
+          `busyMembers` lists all invitees,
+          the initiator waits alone, and if nobody joins within 45s after activation the call ends as `ENDED(timeout)` by the overall "nobody joined" timer (additional invitations do not extend it).
+        - **The initiator being busy -> `CALLER_BUSY`**: before the call is created the initiator is checked against the unified criteria,
+          excluding the existing active call of this group (that is reuse / joining); on a hit the request is refused, nothing is persisted and no room is created.
+        - **No client version check**: neither the caller's version nor the versions of the other party's devices are consulted; every party is treated as a current client.
+        - **Self-collision reuse after a crash**: if a 1v1 slot conflict is **started by the same person + the same callee + the same device** and the state is `CREATING / CALLER_JOINING`,
+          the credentials of that call are returned and the join deadline is reset, instead of busy; from `RINGING` on it is not reused.
+        - **Mutual dial (glare)**: whoever commits the transaction first wins, and **the losing side's transaction fails as a whole** with the dedicated `CALL_GLARE_LOST`
+          instead of `CALLEE_BUSY`: the call occupying the slot is exactly the one the peer placed to me, which is not "the other party is busy".
+          The distinction is made by the server: when the `(caller, callee)` of the conflicting call is exactly the `(callee, caller)` of this request it is judged a mutual dial.
+          On receiving this code the client always **drops this outgoing-call UI, keeps the incoming call ringing, and shows no busy notice**, and need not judge whether the device has an incoming-call UI
+          (that judgement is always wrong while the incoming call has not yet arrived). `data.callId` is the winning call and can be used to match the incoming call that arrives later.
+        - When a group reuses an existing call, `isVideo` follows the existing call.
+
+        **Response codes** (for the integer values see [response-codes.md](./response-codes.md))
+
+        - `SUCCESS` created / reused successfully
+        - `VE-001` parameter validation failed
+        - `CALLER_BUSY` the caller side is busy: a 1v1 active slot conflict, or the caller themselves hits the unified busy criteria (in the room / caller or callee of a non-terminal 1v1 call /
+          holding a group invitation / group initiator during `CREATING`; **returned for both 1v1 and group start**). `data` carries `callId + state + stateVersion` of the occupying call
+        - `CALLEE_BUSY` the other party is busy: the same criteria as above, **regardless of private or group chat**, and people being called / invited by someone else also count. The server also sends `EV-007` to the callee
+          and writes a busy call record (see push-events.md); `data.callId` is **this busy unanswered call**, not the one the callee is
+          in
+        - `CALL_GLARE_LOST` lost a mutual dial (also a slot conflict, but the conflicting call is the one the peer placed to me)
+        - `CALL_CREATING` the 1v1 creation of the same caller + callee + device is still in progress (resend unchanged later)
+        - `GROUP_CALL_CREATING` the call of the same group is being created and the result is undetermined (resend unchanged later)
+        - `CALL_RATE_LIMITED` the creation rate limit was hit
+        - `NOT_GROUP_MEMBER` the caller or any invitee is no longer a current group member (the whole request produces no partial write)
+        - `PARTICIPANT_LIMIT_REACHED` group only: when creating, the initiator + the invitees ringing this time exceed the participant limit (rolled back, no room created); the group already has a call that is full (reuse means joining, the same limit as `/accept`, and no credentials are issued)
+        - `ROOM_CREATE_FAILED` room creation is confirmed failed and the record has entered `FAILED` (the user must start again)
+      operationId: createCall
+      tags: [Calls]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateCallRequest' }
+            examples:
+              dm:
+                summary: 1v1 video call
+                value:
+                  conversationId: "c6d26ac95cb0001a607413151075ed8301ab012b68bcbaf6dc228cf508d6e801"
+                  chatType: 1
+                  isVideo: true
+              group:
+                summary: Group call (two explicit invitees)
+                value:
+                  conversationId: "95299caf765a5c63fc2293f0565cd08fc2a3f0e3e2f72242c13d394c2509f3b9"
+                  chatType: 2
+                  isVideo: false
+                  invitees:
+                    - "c6d26ac95cb0001a607413151075ed8301ab012b68bcbaf6dc228cf508d6e801"
+                    - "ce1b4e904c8bf1c3bb1a3f548d58be2d9589807e3acda01d452b7e6f8a1aa119"
+      responses:
+        '200':
+          description: HTTP 200 is returned for business success and failure alike, told apart by body.code
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreateCallResponse' }
+              examples:
+                dmCreated:
+                  summary: 1v1 created successfully (the client joins the room right away and reports with [API-006])
+                  value:
+                    code: 0
+                    msg: "ok"
+                    data:
+                      callId: "9f0d5b2e-6a41-4d7c-b3a8-1e2f3c4d5e6f"
+                      chatType: 1
+                      state: "CALLER_JOINING"
+                      stateVersion: 2
+                      isVideo: true
+                      roomUrl: "stream://my_call/9f0d5b2e-6a41-4d7c-b3a8-1e2f3c4d5e6f"
+                      token: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.<redacted>"
+                      joinDeadlineAt: 1755492825000
+                      ringDeadlineAt: 1755492880000
+                groupReused:
+                  summary: The group already has an active call, and the credentials of the existing call are returned (this request's invitees were not merged in)
+                  value:
+                    code: 0
+                    msg: "ok"
+                    data:
+                      callId: "3c7a41d0-9b25-4e18-8f6a-2d0b7c9e5a13"
+                      chatType: 2
+                      state: "ACTIVE"
+                      stateVersion: 14
+                      isVideo: false
+                      roomUrl: "stream://my_call/3c7a41d0-9b25-4e18-8f6a-2d0b7c9e5a13"
+                      token: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.<redacted>"
+                      members:
+                        - userPubkey: "ce1b4e904c8bf1c3bb1a3f548d58be2d9589807e3acda01d452b7e6f8a1aa119"
+                          status: "already_in_room"
+                calleeBusy:
+                  summary: The other party is in a call (data.callId is this busy unanswered call, and a record is left in both conversations)
+                  value:
+                    code: 8602
+                    msg: "The other party is on a call"
+                    data:
+                      callId: "5b1c7f3a-2e84-4d09-9a6b-7c3e1f8d2a45"
+                      state: "MISSED"
+                      stateVersion: 1
+                glareLost:
+                  summary: Lost a mutual dial (data.callId is the call the peer placed to me)
+                  value:
+                    code: 8613
+                    msg: "Action failed. Please try again later.\nError code: 8613"
+                    data:
+                      callId: "9f0d5b2e-6a41-4d7c-b3a8-1e2f3c4d5e6f"
+                      state: "CALLER_JOINING"
+                      stateVersion: 2
+
+  /api/v1/calls/{callId}/accept:
+    parameters:
+      - $ref: '#/components/parameters/CallId'
+      - $ref: '#/components/parameters/TraceId'
+      - $ref: '#/components/parameters/RootTraceId'
+      - $ref: '#/components/parameters/Pubkey'
+      - $ref: '#/components/parameters/Timestamp'
+      - $ref: '#/components/parameters/Sign'
+      - $ref: '#/components/parameters/DeviceId'
+    post:
+      summary: "[API-002] Accept call / join group call"
+      description: |
+        The **only entry point** for getting credentials to join the room, shared by 1v1 and group: for 1v1 it is the callee accepting, for a group it is a member joining, both "accepting an invitation"
+        and "joining actively from the banner" (no difference between the two). The server dispatches by the `chatType` of the call itself and the client sends no type.
+        Related flows: dialling and connecting, multi-device answer arbitration,
+        recovery of the answering device after a crash, group accept and decline; see [architecture.md](./architecture.md).
+
+        > The two sides differ only in the server arbitration (1v1 contends, group does not), and the client action is exactly the same: get credentials and join the room.
+        > Splitting it into two endpoints would only make the client write one more call logic that branches by conversation type, and that branch carries no semantics.
+
+        **1v1 (`chatType = 1`)**
+
+        - **CAS contention**: the conditional update `RINGING -> ANSWERED` lets only one `deviceId` succeed, and the server records `accepted_device_id`
+          and writes a 20s deadline for joining the room after accepting; the other devices receive `CALL_ALREADY_ANSWERED` and should close the incoming-call UI and **not request credentials**.
+        - **Resend after a lost response**: when `state` is still `ANSWERED`, the calling device is the `accepted_device_id` and `joinDeadlineAt` has not passed,
+          it is handled as an idempotent success: credentials are re-issued, the deadline is reset from the new accept time, `stateVersion + 1`, and the stop-ringing event is not resent.
+          This covers only the few seconds **within the same process** when a request is resent because the response was lost (together with the 5s / 2 retries policy below) and is not a crash recovery channel.
+        - **A crash after accepting is treated as the call being over, and rejoining the room is not allowed**: after the app is killed and cold-started no entry point can discover this call:
+          the active snapshot does not return `ANSWERED` ([API-007]), and this endpoint also refuses because `joinDeadlineAt` has passed.
+          The server converges by the join deadline, and what the user sees is a missed record, not a half call they can tap back into.
+        - `CONNECTED` and all terminal states always return `CALL_STATE_INVALID`: a crash after connection likewise provides no business re-entry, and the server converges by the leave facts.
+        - The response carries `joinDeadlineAt`.
+
+        **Group (`chatType = 2`)**
+
+        - **No CAS contention**, and several people can join concurrently; joining is allowed only in `ACTIVE / EMPTY_GRACE` (joining during `EMPTY_GRACE` restores `ACTIVE`).
+        - Successfully issuing credentials counts as the member having accepted: in the same transaction their invitation row is **marked as accepted and the deadline reset to 20s** (the row is not deleted: accepted but not yet in the room is still busy,
+          criterion 3 of the unified busy criteria; it turns `joining` in `members[]`), `stateVersion + 1`, and the member's **other devices** are told to stop ringing.
+          If there is no `participant.joined` within 20s the deadline scan clears the row, the member disappears from `members[]` and is no longer busy; the credentials are still usable and tapping join again is enough.
+          **Joining actively from the banner (no invitation row) also adds an accepted row**, busy and `joining` in the same way between accepting and joining the room. Accepting refreshes the `EV-005` of the whole group once.
+        - **No room is created and no in-room member is written**: actually joining the room is confirmed by the `participant.joined` that follows.
+        - The response carries `roomExpAt` (the maximum duration set at room creation; when a member joins the call is already in progress and the duration display needs it) and **does not carry** `joinDeadlineAt`:
+          the 20s above only affects the server's list and busy decisions, and the client need not do anything based on it.
+        - The response **gives no snapshot of ringing members**: that list holds only at the moment credentials are issued, and later changes are neither pushed nor put into the active snapshot,
+          so what the client receives is already stale. Who is in the call is now expressed by the `members` of the [API-007] active snapshot, and who is ringing is covered by the SDK participant events.
+
+        **General**
+
+        - Client timeout policy: a 5s request timeout and 2 retries; after the timeout it shows "failed to answer, please retry" and does not leave the UI silently stuck.
+
+        **Response codes**
+
+        - `SUCCESS` accepted / joined successfully (including the re-fetch by the winning 1v1 device)
+        - `CALL_ALREADY_ANSWERED` 1v1 only: another device has already answered
+        - `NOT_GROUP_MEMBER` group only: no longer a current group member
+        - `PARTICIPANT_LIMIT_REACHED` group only: the group call participant limit has been reached (in the room + the valid invitations of others, i.e. ringing + accepted and joining; the person's own invitation does not count; no credentials are issued. Ringing invitees also take a place, otherwise someone joining from the banner during ringing would crowd them out)
+        - `CALL_STATE_INVALID` the current state does not allow it (`data` returns `state + stateVersion` for the UI to converge)
+      operationId: acceptCall
+      tags: [Calls, GroupCalls]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmptyRequest' }
+            examples:
+              default: { summary: Empty request body, value: {} }
+      responses:
+        '200':
+          description: HTTP 200 is returned for business success and failure alike
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AcceptCallResponse' }
+              examples:
+                accepted:
+                  summary: Accepted successfully
+                  value:
+                    code: 0
+                    msg: "ok"
+                    data:
+                      callId: "9f0d5b2e-6a41-4d7c-b3a8-1e2f3c4d5e6f"
+                      chatType: 1
+                      state: "ANSWERED"
+                      stateVersion: 5
+                      isVideo: true
+                      roomUrl: "stream://my_call/9f0d5b2e-6a41-4d7c-b3a8-1e2f3c4d5e6f"
+                      token: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.<redacted>"
+                      joinDeadlineAt: 1755492865000
+                groupJoined:
+                  summary: Group joined successfully (with roomExpAt, without joinDeadlineAt)
+                  value:
+                    code: 0
+                    msg: "ok"
+                    data:
+                      callId: "3c7a41d0-9b25-4e18-8f6a-2d0b7c9e5a13"
+                      chatType: 2
+                      state: "ACTIVE"
+                      stateVersion: 16
+                      isVideo: false
+                      roomUrl: "stream://my_call/3c7a41d0-9b25-4e18-8f6a-2d0b7c9e5a13"
+                      token: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.<redacted>"
+                      roomExpAt: 1755510000000
+                alreadyAnswered:
+                  summary: Already answered on another device
+                  value:
+                    code: 8606
+                    msg: "Action failed. Please try again later.\nError code: 8606"
+                    data:
+                      callId: "9f0d5b2e-6a41-4d7c-b3a8-1e2f3c4d5e6f"
+                      state: "ANSWERED"
+                      stateVersion: 5
+
+  /api/v1/calls/{callId}/end:
+    parameters:
+      - $ref: '#/components/parameters/CallId'
+      - $ref: '#/components/parameters/TraceId'
+      - $ref: '#/components/parameters/RootTraceId'
+      - $ref: '#/components/parameters/Pubkey'
+      - $ref: '#/components/parameters/Timestamp'
+      - $ref: '#/components/parameters/Sign'
+      - $ref: '#/components/parameters/DeviceId'
+    post:
+      summary: "[API-003] End call / decline"
+      description: |
+        Unified termination endpoint. **The client sends no action or reason**: the server decides the terminal state and `endReason` in the same transaction from the current state, the authenticated role and the `deviceId`.
+        Related flows: decline, cancel and missed; ending during a call;
+        group accept and decline; see [architecture.md](./architecture.md).
+
+        **Arbitration matrix**
+
+        | Call type | Current state / role | Result |
+        | - | - | - |
+        | 1v1 | `RINGING` + callee | `REJECTED` (`reject`) |
+        | 1v1 | `CALLER_JOINING` / `RINGING` + caller | `CANCELED` (`cancel`) |
+        | 1v1 | `ANSWERED` / `CONNECTED` + caller or accepting device | `ENDED` (`hangup` or `network`) |
+        | group | an invited member who is not in the room and whose invitation is valid | only the person's own invitation is cleared (decline), **the group call state does not change** |
+        | group | a member in the room leaves (**including the initiator**) | the person leaves the room and **the group call state does not change** (once in the room <= 1 and there is no valid invitation the server converges through the empty-room grace period) |
+        | group | `CREATING` (nobody in the room yet) + initiator | the whole call ends as `ENDED` (cancel the room creation; outside the publish window, no Nostr) |
+        | group | activated, **the first invitee has not joined the room yet** + initiator | the whole call ends as `ENDED(caller_left)`, `EV-002` to the whole group stops ringing and removes the banner, and Nostr `ended` is sent; a dropped connection's `participant.left` triggers it as well |
+
+        **Business notes**
+
+        - The difference between `hangup` and `network`: when the session of the user who issues `/end` is already interrupted / left it is recorded as `network`, otherwise as `hangup`.
+          When the SDK decides the media is unrecoverable the client **must call this endpoint immediately** and close the local media, and must not just close the UI and wait for the server to converge
+          (otherwise the peer has to wait for Stream to drop the participant, about 20s, + the webhook + the final judgement before it stops waiting).
+        - For 1v1 the terminal state and archive, slot release, the room deletion task and the Nostr publish task (only if the call ever reached `RINGING`) are committed in the same transaction.
+        - In `ANSWERED` / `CONNECTED` only the `accepted_device_id` of the callee can end the call.
+        - A group has **no initiator privilege**: a group call is a meeting room bound to the group_id, and after activation the initiator hanging up and any other member in the room leaving are
+          completely equivalent: only the person leaves the room, and the room converges through the empty-room grace period. The only "whole call" rights the initiator keeps are cancelling the room creation during `CREATING` and "leaving before the first invitee joins the room" (in both nobody is in the room yet and nobody can be affected).
+          "The initiator hangs up -> the whole call ends" is deliberately not implemented: it would make the room deletion task kick everyone else out of the room as soon as the initiator hangs up,
+          while member operations do not change the room state and room closing looks only at headcount.
+          After the call the client must still `leave()` from the SDK as usual; the server also confirms with `participant.left` as a fallback.
+        - **The response `data` is always `{}`**: the client learns the **state** from the downlink event `call.end` ([push-events.md](./push-events.md)) and converges its UI.
+          The persisted end reason enum and `endedAt` are **not sent to clients** (the `call.end.data.endReason` sent to the initiator when a group call times out with nobody joining is a localized notice text; when a 1v1 call times out while ringing and the callee was not alerted of the incoming call, the caller's `call.end.data` also carries the structured mark `calleeNotAlerted` ([API-008], friends only, rate-limited); see push-events.md), and the call entry in the chat page is rendered from the Nostr record
+          (see push-events.md). Both are still persisted on the server: `endedAt` takes the media end time of the Stream session-ended event,
+          and is `null` until it arrives, backfilled afterwards without rolling back the business terminal state; the complete values of `endReason` are in
+          the CHECK constraint of `calls.end_reason` in the ent schema (`internal/ent_call/schema`).
+
+        **Response codes**
+
+        - `SUCCESS` ended / declined
+        - `CALL_STATE_INVALID` the current state does not allow it (including an invalid group invitation)
+      operationId: endCall
+      tags: [Calls]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmptyRequest' }
+            examples:
+              default: { summary: Empty request body, value: {} }
+      responses:
+        '200':
+          description: HTTP 200 is returned for business success and failure alike
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EndCallResponse' }
+              examples:
+                ok:
+                  summary: Accepted (decline / hang up / leave the room / group dissolution share the same response)
+                  value:
+                    code: 0
+                    msg: "ok"
+                    data: {}
+                stateInvalid:
+                  summary: The current state does not allow it (e.g. the call has ended)
+                  value:
+                    code: 8610
+                    msg: "Action failed. Please try again later.\nError code: 8610"
+                    data:
+                      callId: "9f0d5b2e-6a41-4d7c-b3a8-1e2f3c4d5e6f"
+                      state: "ENDED"
+                      stateVersion: 9
+
+  /api/v1/calls/{callId}/invite:
+    parameters:
+      - $ref: '#/components/parameters/CallId'
+      - $ref: '#/components/parameters/TraceId'
+      - $ref: '#/components/parameters/RootTraceId'
+      - $ref: '#/components/parameters/Pubkey'
+      - $ref: '#/components/parameters/Timestamp'
+      - $ref: '#/components/parameters/Sign'
+      - $ref: '#/components/parameters/DeviceId'
+    post:
+      summary: "[API-005] Invite group members during a call"
+      description: |
+        A member in the room invites other group members to join the group call. Related flow: inviting members during a call; see [architecture.md](./architecture.md).
+
+        **Business notes**
+
+        - The caller must be a **current member in the room** (the server decides by the persisted in-room member list).
+        - Both `ACTIVE` and `EMPTY_GRACE` can call it: a member waiting alone in the empty-room grace period keeps the call alive with a new invitation:
+          once a valid invitation lands the room is no longer empty (empty-room definition), and the grace period is cleared and the call returns to `ACTIVE`.
+        - For people who are not in the room and not ringing a 45s invitation deadline is written and the invitation is pushed; **those already in the room or with an unexpired invitation are skipped directly and not rung again**.
+        - **Busy people are not invited this time**: members who hit the unified busy criteria (in the room / caller or callee of a non-terminal 1v1 call / holding a group invitation / group initiator during `CREATING`)
+          get no invitation row, no ringing and no `EV-001`, and instead a separate `EV-007` notice "you are in a call and cannot join for now"
+          (see push-events.md); they appear in `busyMembers` of the response, from which the inviter chooses the single-person / multi-person text by count.
+          Busy people are still outside the call and still receive the `EV-005` banner: after hanging up the other call they can join from the banner.
+        - **Participant limit**: in the room + valid invitations (ringing + joining) + newly ringing this time exceeding the limit ->
+          `PARTICIPANT_LIMIT_REACHED`, the whole request is refused and no row is written. Ringing ones count too, so that when several people invite at the same time those beyond the limit do not ring anyway;
+          a request that adds nobody new (all are in the room / already ringing) is not blocked.
+        - `stateVersion + 1` only when something really changed; because of the previous point, repeatedly inviting the same group of people is naturally idempotent and needs no idempotency key.
+        - **The response carries the complete `members`** (the room participants snapshot, with the same structure as [API-007], including the invitees of this round): who is in the room
+          (`already_in_room`), who is ringing (`already_ringing`) and who has accepted and is on the way into the room (`joining`) is expressed by the list; "whom was invited and whom was skipped" is not expressed separately:
+          those already in the room are in the list, so the semantics are self-contained. Busy people are not in `members` (they are not people in the call) and go through `busyMembers`.
+        - The invitation event does not contain `roomUrl` / `token`.
+
+        **Response codes**
+
+        - `SUCCESS` the invitation is done (including the case where all were skipped and in fact no invitation was added)
+        - `CALL_PARTICIPANT_REQUIRED` the inviter is not a current member in the room
+        - `NOT_GROUP_MEMBER` the caller or any invitee is no longer a group member (the whole request produces no partial write)
+        - `INVITE_RATE_LIMITED` the invitation rate limit was hit (retry later)
+        - `CALL_STATE_INVALID` the call state does not allow inviting, or the overall "nobody joined" timer has expired and the call is ending
+        - `PARTICIPANT_LIMIT_REACHED` adding this invitation would exceed the group call participant limit (the whole request is refused; `data` carries `callId + state + stateVersion` of the current call)
+      operationId: inviteCallMembers
+      tags: [GroupCalls]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InviteRequest' }
+            examples:
+              default:
+                summary: Invite two group members
+                value:
+                  invitees:
+                    - "aa01a0c6dea53bc5d26bcdfbdcba979169326ec59b80d8813a348f139409a5e7"
+                    - "ce1b4e904c8bf1c3bb1a3f548d58be2d9589807e3acda01d452b7e6f8a1aa119"
+      responses:
+        '200':
+          description: HTTP 200 is returned for business success and failure alike
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InviteResponse' }
+              examples:
+                ok:
+                  summary: The invitation is accepted (one is in the room, one starts ringing, one is busy and not invited)
+                  value:
+                    code: 0
+                    msg: "ok"
+                    data:
+                      members:
+                        - userPubkey: "c6d26ac95cb0001a607413151075ed8301ab012b68bcbaf6dc228cf508d6e801"
+                          status: "already_in_room"
+                        - userPubkey: "aa01a0c6dea53bc5d26bcdfbdcba979169326ec59b80d8813a348f139409a5e7"
+                          status: "already_ringing"
+                      busyMembers:
+                        - "ce1b4e904c8bf1c3bb1a3f548d58be2d9589807e3acda01d452b7e6f8a1aa119"
+
+  /api/v1/calls/{callId}/ring-status:
+    parameters:
+      - $ref: '#/components/parameters/CallId'
+      - $ref: '#/components/parameters/TraceId'
+      - $ref: '#/components/parameters/RootTraceId'
+      - $ref: '#/components/parameters/Pubkey'
+      - $ref: '#/components/parameters/Timestamp'
+      - $ref: '#/components/parameters/Sign'
+      - $ref: '#/components/parameters/DeviceId'
+    post:
+      summary: "[API-008] Report the ring status"
+      description: |
+        The callee device of a 1v1 call reports whether the incoming call alerted the user **on this device**. Currently only iOS sends `alerted=false`,
+        when its CallKit report is filtered by do-not-disturb / Focus (`CXErrorCodeIncomingCallError.filteredByDoNotDisturb`);
+        when the same device later reports successfully and rings, it sends `alerted=true` to retract.
+
+        **Business notes**
+
+        - **Recorded only: no state change and no event**: other devices of the same account may still be ringing normally, and the call waits for an answer or the timeout as usual.
+        - The device is taken from the `Device-Id` of the authentication context, never from the request body. Recorded per device (Redis, expires after 6h).
+        - **The hint is given only between friends**: the server has no access to the friend relation, so the callee client decides whether the caller is a friend
+          and sends `callerFriend: true` with `alerted=false`. An `alerted=false` without `callerFriend` or with `false`
+          is **not recorded** (server log only); the response is the same as for a recorded report, so this call never gives the caller the mark. `alerted=true` (retract) ignores `callerFriend`.
+        - When ringing times out and the call moves to `MISSED`, the caller's `call.end.data` carries `calleeNotAlerted: true` only if **every** device of the callee
+          (device directory: online connections plus the devices with a push token registered at the push service) reported `alerted=false`, and this caller -> callee pair
+          has not had the mark within the rate-limit window (a structured mark without text; the client shows its existing "no answer" text, see push-events.md);
+          if one device did not report, or the mark was already sent within the window, the field is absent (`false` is never sent). The callee's copy never carries it. The call record is still `timeout`.
+          It is sent only through the WS `call.end`: `call.end` is not sent by offline push, and the active snapshot ([API-007]) contains no 1v1 terminal state.
+        - **Rate limit**: the same caller -> callee pair (per direction) gets the mark at most once within `call.notAlertedHintWindowSec` (default 24h),
+          so that calling someone repeatedly cannot be used to probe whether they turned on do-not-disturb. The quota is taken only when the previous point holds; a plain timeout or a call without reports takes none.
+        - The client does not retry a failed report and does not tell the user; it only logs it.
+
+        **Response codes**
+
+        - `SUCCESS` accepted, `data` is always `{}` (also returned when the store is not configured, the write fails, or a non-friend report is not recorded; server log only)
+        - `CALL_STATE_INVALID` the call does not exist, the requester is not the callee of a 1v1 call, or the call is no longer `RINGING`
+        - `INVALID_PARAM` (8400) `alerted` missing, `reason` longer than 32 characters, or no `Device-Id`
+      operationId: reportRingStatus
+      tags: [Sync]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RingStatusRequest' }
+            examples:
+              filtered: { summary: Filtered by do-not-disturb / Focus (the caller is a friend), value: { alerted: false, callerFriend: true, reason: "filtered" } }
+              notFriend: { summary: Filtered but the caller is not a friend (not recorded), value: { alerted: false, callerFriend: false, reason: "filtered" } }
+              retract: { summary: The same device rang later, value: { alerted: true } }
+      responses:
+        '200':
+          description: Acceptance result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EndCallResponse' }
+              examples:
+                ok:
+                  summary: Recorded
+                  value: { code: 0, msg: "ok", data: {} }
+
+  /api/v1/calls/{callId}/joined-hint:
+    parameters:
+      - $ref: '#/components/parameters/CallId'
+      - $ref: '#/components/parameters/TraceId'
+      - $ref: '#/components/parameters/RootTraceId'
+      - $ref: '#/components/parameters/Pubkey'
+      - $ref: '#/components/parameters/Timestamp'
+      - $ref: '#/components/parameters/Sign'
+      - $ref: '#/components/parameters/DeviceId'
+    post:
+      summary: "[API-006] Report joined the room (triggers early verification)"
+      description: |
+        The client SDK calls it **immediately** after receiving the `joined` callback, which triggers the server to do one fresh presence verification.
+        Related flows: dialling and connecting (1v1), group start and the first member joining (group); see [architecture.md](./architecture.md).
+
+        **This endpoint is not a fact report and changes no state**: it is only a signal that "it is worth verifying the facts now"; state transitions are still driven only by verified room facts.
+        Its value is that the moment the callee starts ringing is no longer held hostage by the delivery latency of the Stream webhook (when the first delivery of a webhook fails, the redelivery after backoff most likely comes later than the 20s fallback deadline).
+
+        **Business notes**
+
+        - Scope: a 1v1 caller in `CALLER_JOINING`; a group member joining the room while in `CREATING` (room already created). **In every other state it returns the current state directly and does not query presence.**
+        - When the snapshot confirms presence in the room it performs **exactly the same conditional transition** as the final judgement on deadline (1v1 makes up `RINGING` and sends the incoming call; a group makes up `ACTIVE` and sends the invitations and the banner);
+          a webhook / deadline arriving later automatically becomes a no-op because the state condition is not met, and the webhook still records the session as usual.
+        - Protection: only one in-flight presence query is kept per call at a time (single-flight), and the rate limit is 3 per call;
+          **a presence query failure silently returns the current state**, with no retry and no alert: everything falls back to the webhook and the 20s deadline path.
+        - The response does not contain `roomUrl` / `token`.
+
+        **Response codes**
+
+        - `SUCCESS` accepted (whether or not a transition was triggered)
+        - A non-participant of this call uses the generic platform permission code
+      operationId: reportCallJoined
+      tags: [Calls]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmptyRequest' }
+            examples:
+              default: { summary: Empty request body, value: {} }
+      responses:
+        '200':
+          description: Always returns the current state and version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JoinedHintResponse' }
+              examples:
+                promoted:
+                  summary: Verification passed and the call was moved to ringing early
+                  value:
+                    code: 0
+                    msg: "ok"
+                    data:
+                      state: "RINGING"
+                      stateVersion: 3
+                noop:
+                  summary: The webhook handled it first and this call is a no-op
+                  value:
+                    code: 0
+                    msg: "ok"
+                    data:
+                      state: "RINGING"
+                      stateVersion: 3
+
+  /api/v1/calls/active:
+    parameters:
+      - $ref: '#/components/parameters/TraceId'
+      - $ref: '#/components/parameters/RootTraceId'
+      - $ref: '#/components/parameters/Pubkey'
+      - $ref: '#/components/parameters/Timestamp'
+      - $ref: '#/components/parameters/Sign'
+      - $ref: '#/components/parameters/DeviceId'
+    get:
+      summary: "[API-007] Query the active call snapshot"
+      description: |
+        Returns the complete snapshots of all **non-terminal** calls of the current user, and is the foreground compensation entry after a missed push.
+        Related flow: foreground compensation and the active snapshot; see [push-events.md](./push-events.md).
+
+        **Business notes**
+
+        - Returned within **one database consistent snapshot**; **it contains no `token` / `roomUrl`** (group items contain the room participants list `members`).
+        - When to call: cold start, switching to the foreground, WS reconnect. The client must **first establish WS and buffer events, then fetch this endpoint**, apply the snapshot, consume the buffered events by `stateVersion`
+          and finally switch to real-time consumption (to avoid missing events between snapshot generation and WS connection).
+        - A local call that is not in the snapshot -> already terminal or no longer accessible, so the client closes the corresponding UI and deletes the local active record.
+        - **1v1 returns only `RINGING`** and every other state stays out of the snapshot: the purpose of the snapshot is to "make up for missed incoming calls", and a call that is connected
+          disappears together with the process and can only be reconciled with the CallClient already held by that process; putting it in the snapshot cannot be used to recover media and would lure the client into doing the wrong thing.
+          Correspondingly, a 1v1 item carries only one deadline, `ringDeadlineAt`.
+        - A group `CREATING` call is returned to the initiator only; `ACTIVE / EMPTY_GRACE` is returned to all current group members (to restore the banner),
+          and `inviteDeadlineAt` / `invitedAt` / `inviterPubkey` **contain only the invitation that belongs to the current user**.
+        - A group item also carries `members`: the current room participants and the invited members who are still ringing, for drawing "who is in the call" before joining the room.
+        - **The response contains no server time**: whether each deadline has passed is decided by the client with **local time**.
+          Client clocks are already kept within an acceptable deviation by the signed `Timestamp` check, and sending a server time as well would only add one more alignment logic.
+
+        **Response codes**
+
+        - `SUCCESS` always succeeds (`calls` is an empty array when there is no call)
+      operationId: listActiveCalls
+      tags: [Sync]
+      responses:
+        '200':
+          description: Complete active snapshot
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActiveCallsResponse' }
+              examples:
+                mixed:
+                  summary: One 1v1 call ringing + one group call active
+                  value:
+                    code: 0
+                    msg: "ok"
+                    data:
+                      calls:
+                        - callId: "9f0d5b2e-6a41-4d7c-b3a8-1e2f3c4d5e6f"
+                          chatType: 1
+                          conversationId: "c6d26ac95cb0001a607413151075ed8301ab012b68bcbaf6dc228cf508d6e801"
+                          state: "RINGING"
+                          stateVersion: 3
+                          isVideo: true
+                          roomExpAt: 1755500000000
+                          callerPubkey: "c6d26ac95cb0001a607413151075ed8301ab012b68bcbaf6dc228cf508d6e801"
+                          calleePubkey: "aa01a0c6dea53bc5d26bcdfbdcba979169326ec59b80d8813a348f139409a5e7"
+                          ringDeadlineAt: 1755492845000
+                        - callId: "3c7a41d0-9b25-4e18-8f6a-2d0b7c9e5a13"
+                          chatType: 2
+                          conversationId: "95299caf765a5c63fc2293f0565cd08fc2a3f0e3e2f72242c13d394c2509f3b9"
+                          state: "ACTIVE"
+                          stateVersion: 16
+                          isVideo: false
+                          roomExpAt: 1755510000000
+                          groupId: "8cc8e0ea0ec1f3aa290a17a4529ce9116b5140c7a32504994d02b4f33396bc4b"
+                          inviteDeadlineAt: 1755492900000
+                          invitedAt: 1755492855000
+                          inviterPubkey: "c6d26ac95cb0001a607413151075ed8301ab012b68bcbaf6dc228cf508d6e801"
+                          members:
+                            - userPubkey: "ce1b4e904c8bf1c3bb1a3f548d58be2d9589807e3acda01d452b7e6f8a1aa119"
+                              status: "already_in_room"
+
+  /api/v1/debug/notice:
+    parameters:
+      - $ref: '#/components/parameters/TraceId'
+      - $ref: '#/components/parameters/RootTraceId'
+      - $ref: '#/components/parameters/Pubkey'
+      - $ref: '#/components/parameters/Timestamp'
+      - $ref: '#/components/parameters/Sign'
+      - $ref: '#/components/parameters/DeviceId'
+    post:
+      summary: "[DEBUG-001] Trigger an app notice and conversation notification (debug environments only)"
+      description: |
+        For client integration testing: one endpoint triggers both the API response notice `notice`
+        and the long-connection conversation notification `chat-message-notification` (see push-events.md).
+        **Registered only when `basic.Env = debug`; production has no such route**; the handling logic is `appnotice/debugapi` of go-common.
+
+        **Business notes**
+
+        - All request body fields are optional. The response envelope is echoed as requested: `code` defaults to 0 and `msg` defaults to `success` (returned as is, with no multi-language rendering),
+          and when `data` is not sent a successful response has `{}` and a failure response has `null`.
+        - `notice` is echoed as is without validation: if it is not sent the response has no such field, if `null` is sent it is `null`, and an unknown `type` is returned just the same.
+        - With `chatMessage` a conversation notification is first sent over the long-lived connection: `targetPubkey` defaults to the caller themselves and may name someone else;
+          when `deviceId` is empty it is sent to all online devices of the target; `createdAt` (Unix **seconds**) defaults to the current time. Only online connections are targeted, with no redelivery and no push.
+          The delivery result is written in the response header `X-Debug-Chat-Message`: `online` / `offline` / `failed`.
+
+        **Response codes**
+
+        - the `code` echoed as requested
+        - `INVALID_PARAM` (8400): the request body is not JSON, or `chatMessage` lacks `chatId` / `content`, `createdAt` is not in seconds,
+          or `targetPubkey` is not a 64-character HEX (nothing is sent in that case)
+      operationId: debugNotice
+      tags: [Debug]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code: { type: integer, description: "The echoed business code, default 0" }
+                msg: { type: string, description: "The echoed msg, default success" }
+                data: { description: "The echoed data, any JSON" }
+                notice:
+                  type: object
+                  nullable: true
+                  description: Echoed as is
+                  properties:
+                    type: { type: string, enum: [toast, dialog] }
+                    title: { type: string }
+                    content: { type: string }
+                chatMessage:
+                  type: object
+                  required: [chatId, content]
+                  properties:
+                    chatId: { type: string, description: "Peer pubkey of a private chat / group ID / channel ID" }
+                    content: { type: string, description: "Message body, plain text" }
+                    createdAt: { type: integer, format: int64, description: "Unix seconds, defaults to the current time" }
+                    targetPubkey: { type: string, description: "Receiver, defaults to the caller themselves" }
+                    deviceId: { type: string, description: "Send only to this device (Device-Id); empty = all online devices" }
+            examples:
+              toast:
+                summary: Success response with a Toast
+                value: { notice: { type: toast, title: "", content: "Request submitted" } }
+              dialogOnError:
+                summary: Failure response with a Dialog
+                value: { code: 8608, msg: "The group call is full", notice: { type: dialog, title: "Cannot join", content: "The call is full" } }
+              chatMessage:
+                summary: Send a conversation notification to all online devices of the caller
+                value: { chatMessage: { chatId: "8cc8e0ea0ec1f3aa290a17a4529ce9116b5140c7a32504994d02b4f33396bc4b", content: "The conversation status has been updated" } }
+      responses:
+        '200':
+          description: The envelope echoed as requested
+          headers:
+            X-Debug-Chat-Message:
+              description: The delivery result when `chatMessage` is present
+              schema: { type: string, enum: [online, offline, failed] }
+          content:
+            application/json:
+              examples:
+                toast:
+                  summary: Success response with a Toast
+                  value: { code: 0, msg: "success", data: {}, notice: { type: toast, title: "", content: "Request submitted" } }
+                dialogOnError:
+                  summary: Failure response with a Dialog
+                  value: { code: 8608, msg: "The group call is full", data: null, notice: { type: dialog, title: "Cannot join", content: "The call is full" } }
+
+components:
+
+  parameters:
+    CallId:
+      name: callId
+      in: path
+      required: true
+      description: Call ID (UUIDv4; also the Stream call id and the CallKit uuid, never reused)
+      schema: { type: string, format: uuid, maxLength: 64, pattern: '^[A-Za-z0-9_-]+$' }
+    TraceId:
+      name: Trace-Id
+      in: header
+      required: true
+      description: Unique ID of each request chain
+      schema: { type: string, format: uuid }
+    RootTraceId:
+      name: Root-Trace-Id
+      in: header
+      required: true
+      description: Unique ID of the client cold start
+      schema: { type: string, format: uuid }
+    Pubkey:
+      name: Pubkey
+      in: header
+      required: true
+      description: Nostr public key of the caller (64-character HEX)
+      schema: { type: string, minLength: 64, maxLength: 64 }
+    Timestamp:
+      name: Timestamp
+      in: header
+      required: true
+      description: Timestamp (13-digit milliseconds)
+      schema: { type: integer, format: int64 }
+    Sign:
+      name: Sign
+      in: header
+      required: true
+      description: Request signature (verified by the gateway)
+      schema: { type: string }
+    DeviceId:
+      name: Device-Id
+      in: header
+      required: true
+      description: Unique device ID; one of the bases for multi-device answer arbitration and for the server's idempotency derivation, and the server trusts only this header and not the request body
+      schema: { type: string, format: uuid }
+
+  schemas:
+
+    CommonResponse:
+      type: object
+      required: [code, msg]
+      properties:
+        code:
+          type: integer
+          description: "0 = success; for non-zero values see response-codes.md"
+          example: 0
+        msg:
+          type: string
+          description: |
+            On success it is `"ok"`. On failure it is **always** a user text already rendered in the **language of the request UA** and ready to display:
+            codes with a dedicated text use it, and the others use the generic error text with the error code appended (the code -> key table is in "msg of failure responses" in response-codes.md);
+            when cms lacks an entry it falls back to the **key itself**, which the client can match against its local text table. The client still branches only on `code` and must not decide by `msg`.
+          example: "ok"
+
+    EmptyRequest:
+      type: object
+      description: Empty request body (the user and the device identity are taken from the authentication context)
+      additionalProperties: false
+
+    RingStatusRequest:
+      type: object
+      description: "[API-008] Ring status; the device is taken from the authentication context"
+      required: [alerted]
+      properties:
+        alerted:
+          type: boolean
+          description: false = this device did not alert the user (for example iOS do-not-disturb / Focus filtered the system incoming call); true = retract an earlier false of this device
+        callerFriend:
+          type: boolean
+          description: |
+            Optional. Whether the callee client judged the caller to be one of its friends. With `alerted=false` only `true` is recorded;
+            absent or `false` is not recorded and the response is still a success. Ignored with `alerted=true`.
+        reason:
+          type: string
+          maxLength: 32
+          description: Server log only (for example filtered); takes no part in the decision
+
+    BusinessErrorData:
+      type: object
+      description: The data on a business failure; null as a whole when the server did not locate the call
+      properties:
+        callId: { type: string, nullable: true }
+        state: { type: string, nullable: true, description: "The current state, for the client UI to converge" }
+        stateVersion: { type: integer, format: int64, nullable: true }
+
+    CallCredential:
+      type: object
+      description: Common fields of credential responses; they appear only in successful write responses and not in downlink events or the active snapshot
+      required: [callId, chatType, state, stateVersion, isVideo, roomUrl, token, mediaProvider]
+      properties:
+        callId: { type: string, format: uuid, example: "9f0d5b2e-6a41-4d7c-b3a8-1e2f3c4d5e6f" }
+        chatType: { $ref: '#/components/schemas/ChatType' }
+        state: { $ref: '#/components/schemas/CallState' }
+        stateVersion:
+          type: integer
+          format: int64
+          description: Per-call version fence; the client first applies the result and then advances its local version to this value, and downlink events of the same version afterwards are treated as duplicates
+          example: 2
+        isVideo: { type: boolean, example: true }
+        roomUrl: { type: string, description: "Placeholder join address `stream://<callType>/<callId>` (Stream has no room URL concept; it is derived from callType + callId and is consistent with mediaConfig)" }
+        token: { type: string, description: "Stream call token (signed locally by the server with HS256, limited to this one call, valid for at most the room lifetime; must never be written to logs)" }
+        mediaProvider:
+          type: string
+          enum: [stream]
+          description: The media provider of this deployment, from which the client selects its SDK; the only value is `stream`
+        mediaConfig:
+          type: object
+          description: |
+            Parameters the provider needs to join a room, public values only: `stream` = `{apiKey, callType, callId}`;
+            never contains secrets
+
+    ChatType:
+      type: integer
+      description: "Conversation type: `1` = 1v1, `2` = group chat. It has the same name and shape as `chatType` of the request body, so both client sides can share one type."
+      enum: [1, 2]
+
+    CallState:
+      type: string
+      description: |
+        1v1: `CREATING / CALLER_JOINING / RINGING / ANSWERED / CONNECTED` + terminal `REJECTED / CANCELED / MISSED / FAILED / ENDED`;
+        group: `CREATING / ACTIVE / EMPTY_GRACE` + terminal `FAILED / ENDED`. Terminal states do not appear in the active snapshot.
+      enum:
+        - CREATING
+        - CALLER_JOINING
+        - RINGING
+        - ANSWERED
+        - CONNECTED
+        - ACTIVE
+        - EMPTY_GRACE
+        - REJECTED
+        - CANCELED
+        - MISSED
+        - FAILED
+        - ENDED
+
+    CreateCallRequest:
+      type: object
+      required: [conversationId, chatType, isVideo]
+      properties:
+        conversationId:
+          type: string
+          description: Conversation ID; the peer pubkey when `chatType=1`, the groupId when `chatType=2`
+          minLength: 64
+          maxLength: 64
+        chatType:
+          allOf:
+            - $ref: '#/components/schemas/ChatType'
+          description: |
+            Given explicitly by the client: a call is started from a chat page,
+            and whether it is a single or group chat is already determined when the page is opened, so the server no longer looks it up (saving one conversation service query on the hot path of call creation).
+            A false type grants no permission: the group path still validates that the caller is a current group member (`NOT_GROUP_MEMBER`).
+        isVideo:
+          type: boolean
+          description: Whether it is a video call (when an existing group call is reused the existing call prevails)
+        invitees:
+          type: array
+          description: Valid for groups only; explicitly invited members ring and the other group members receive only the banner. Empty means start without inviting
+          items: { type: string, minLength: 64, maxLength: 64 }
+          maxItems: 50
+        username:
+          type: string
+          maxLength: 256
+          description: |
+            The original name in the metadata of the initiator (inviter). Used only for the username of push payloads
+            and shown when the receiving end finds no local remark. Optional; when it is absent the server sends an empty string.
+        groupName:
+          type: string
+          maxLength: 256
+          description: |
+            For group chats, the original name from the group metadata, used only for the groupName of push payloads.
+            If it was not sent at creation and is sent on invitation it is filled in; when neither sent it, group incoming-call / missed pushes fall back to "mosavi" (see push-events.md).
+
+    CreateCallData:
+      allOf:
+        - $ref: '#/components/schemas/CallCredential'
+        - type: object
+          properties:
+            joinDeadlineAt:
+              type: integer
+              format: int64
+              nullable: true
+              description: |
+                Join deadline (always returned for 1v1; for a group only while still `CREATING`) = **the moment the room is ready and credentials are issued + 25s**
+                (for a resend from the same 1v1 device it is recomputed from the resend time).
+                The server itself decides the first-join timeout and clears the room at **+20s**, and the deadline sent to the client is 5s later:
+                the client uses it only to decide "when to stop waiting", and these 5s guarantee that the client never gives up before the server
+                and declares dead a call the server is still advancing.
+            ringDeadlineAt:
+              type: integer
+              format: int64
+              nullable: true
+              description: |
+                The **fallback deadline** for the caller to wait for an answer (used only by the client to decide when to stop waiting and not necessarily related to ringing itself: the server judges `MISSED` at
+                activation + 45s and pushes `call.end` at that time) = **the server first-join deadline + the ring duration 45s + 15s margin**
+                (= `joinDeadlineAt` + 55s; for a new call, the moment credentials are issued + 80s).
+                Always returned for 1v1; for a group it is returned together with `joinDeadlineAt` (while still `CREATING`) and is the fallback ringing deadline of invitees:
+                the ringing of group invitations is refreshed uniformly at activation to activation + 45s, on the same basis as 1v1 (when nobody is invited there is no ringing and it can be ignored).
+
+                Server-side ringing starts to be timed only when the caller has joined the room and the call is activated to `RINGING` (activation + 45s decides `MISSED`),
+                so there is no real deadline when the create response returns. This value is computed as "the caller is activated at the join deadline" (the server join deadline + 45s),
+                plus a 15s margin, and is used only by the client as a fallback to decide when to stop waiting; `joinDeadlineAt` still adds only 5s:
+
+                - Activation only requires the call to still be `CALLER_JOINING` and does not look at the join deadline: after the deadline and before the next expiry scan (every 5s)
+                  it can still be activated, this stretch is absorbed by the 15s margin, and normally the client does not give up before the server.
+                - When provider in-room queries keep failing, the expiry scan retries up to 60s after the join deadline, and the server deadline of a call activated in that period is later than this value.
+
+                The caller usually joins the room within 1-3s, and the real deadline is generally about 30s earlier than this value; the server ends the call at that time and pushes
+                `call.end` (`MISSED`), and the client goes by the event. After activation the `ringDeadlineAt` of the incoming-call event / push / [API-007] active snapshot
+                uses the same basis: the server-decided deadline + 15s margin.
+            members:
+              type: array
+              nullable: true
+              description: |
+                Group only, always present in group responses. The room participants snapshot, with the same structure as [API-007] (the initiator is always first when in the room `already_in_room` or on the way in `joining`, and the rest are grouped as in the room -> on the way in -> ringing, ascending by pubkey within a group):
+                when an existing call is reused it is "who is already in the call / who is ringing", and for a new call it is the initiator (`joining`) + this request's invitee list (`already_ringing`).
+              items: { $ref: '#/components/schemas/ActiveCallMember' }
+            busyMembers:
+              type: array
+              description: |
+                Group only, always present in group responses (new and reused; `[]` when there is none). The members who could not be invited this time because they are busy (the unified criteria): they get no invitation row,
+                no ringing and no `EV-001`, and instead each receive one `EV-007`. The caller side chooses the text by count: 1 person ->
+                `call_group_member_busy_single`, several people -> `call_group_member_busy_other`.
+              items: { type: string, minLength: 64, maxLength: 64 }
+
+    CreateCallResponse:
+      allOf:
+        - $ref: '#/components/schemas/CommonResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              nullable: true
+              oneOf:
+                - $ref: '#/components/schemas/CreateCallData'
+                - $ref: '#/components/schemas/BusinessErrorData'
+
+    AcceptCallData:
+      description: |
+        The response body shared by accepting (1v1) and joining (group). The two additional fields are mutually exclusive and neither is in `required`:
+        which one is given is decided by the `chatType` of the call, and OpenAPI cannot express this dependency, so it is stated here:
+        `chatType = 1` always carries `joinDeadlineAt`, and `chatType = 2` always carries `roomExpAt`.
+      allOf:
+        - $ref: '#/components/schemas/CallCredential'
+        - type: object
+          properties:
+            joinDeadlineAt:
+              type: integer
+              format: int64
+              description: |
+                1v1 only. The deadline to join the room after accepting = **the accept time + 25s** (the server decides the timeout at +20s, and the extra 5s follows the same basis as [API-001]);
+                when the winning device re-fetches credentials it is reset from the new accept time.
+            roomExpAt:
+              type: integer
+              format: int64
+              description: |
+                Group only. Room expiry time = the product maximum duration set at room creation (4h), which can be used directly for call duration display.
+              example: 1755510000000
+
+    AcceptCallResponse:
+      allOf:
+        - $ref: '#/components/schemas/CommonResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              nullable: true
+              oneOf:
+                - $ref: '#/components/schemas/AcceptCallData'
+                - $ref: '#/components/schemas/BusinessErrorData'
+
+    EndCallData:
+      type: object
+      description: |
+        Always the empty object `{}`. The terminal state, `endReason` and `endedAt` are persisted on the server only, and the client converges its local UI through downlink events
+        (stop ringing / group end); `endedAt` holds only after the Stream session-ended event,
+        so this response cannot give a final value, and it is better to give none than a value that will change.
+      additionalProperties: false
+
+    EndCallResponse:
+      allOf:
+        - $ref: '#/components/schemas/CommonResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              nullable: true
+              anyOf:
+                - $ref: '#/components/schemas/EndCallData'
+                - $ref: '#/components/schemas/BusinessErrorData'
+
+    InviteRequest:
+      type: object
+      required: [invitees]
+      properties:
+        invitees:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: { type: string, minLength: 64, maxLength: 64 }
+        username:
+          type: string
+          maxLength: 256
+          description: |
+            The original name in the metadata of the initiator (inviter). Used only for the username of push payloads
+            and shown when the receiving end finds no local remark. Optional; when it is absent the server sends an empty string.
+        groupName:
+          type: string
+          maxLength: 256
+          description: |
+            For group chats, the original name from the group metadata, used only for the groupName of push payloads.
+            If it was not sent at creation and is sent on invitation it is filled in; when neither sent it, group incoming-call / missed pushes fall back to "mosavi" (see push-events.md).
+
+    ActiveCallMember:
+      type: object
+      description: Entry of the group call room participants snapshot
+      required: [userPubkey, status]
+      properties:
+        userPubkey: { type: string, minLength: 64, maxLength: 64 }
+        status:
+          type: string
+          enum: [already_in_room, already_ringing, joining]
+          description: "`already_in_room` = currently in the room; `already_ringing` = the invitation is still valid and not yet accepted; `joining` = credentials obtained and on the way into the room (the initiator during CREATING, or an invitee who accepted but has not yet joined the room). Busy people are not in this list: they were not invited this time, see `busyMembers`"
+
+    InviteData:
+      type: object
+      description: |
+        The complete room participants snapshot (including the invitees of this round). "Whom was invited and whom was skipped" is not expressed separately:
+        those already in the room are in the list (`already_in_room`), and new invitees are `already_ringing`.
+        People who could not be invited this time because they are busy go through `busyMembers`.
+      required: [members, busyMembers]
+      properties:
+        members:
+          type: array
+          description: The same structure as [API-007]; the initiator is always first when in the room or on the way in, and the rest are grouped as in the room -> on the way in -> ringing, ascending by pubkey within a group
+          items: { $ref: '#/components/schemas/ActiveCallMember' }
+        busyMembers:
+          type: array
+          description: |
+            Members who could not be invited this time because they are busy (the unified criteria). The caller side chooses the text by count:
+            1 person -> `call_group_member_busy_single`, several people -> `call_group_member_busy_other`.
+            It appears only in this response and in no downlink event payload. Always present, `[]` when there is none.
+          items: { type: string, minLength: 64, maxLength: 64 }
+
+    InviteResponse:
+      allOf:
+        - $ref: '#/components/schemas/CommonResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              nullable: true
+              anyOf:
+                - $ref: '#/components/schemas/InviteData'
+                - $ref: '#/components/schemas/BusinessErrorData'
+
+    JoinedHintData:
+      type: object
+      required: [state, stateVersion]
+      properties:
+        state: { $ref: '#/components/schemas/CallState' }
+        stateVersion: { type: integer, format: int64 }
+
+    JoinedHintResponse:
+      allOf:
+        - $ref: '#/components/schemas/CommonResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              nullable: true
+              allOf:
+                - $ref: '#/components/schemas/JoinedHintData'
+
+    CallSnapshot:
+      type: object
+      required: [callId, chatType, conversationId, state, stateVersion, isVideo, roomExpAt]
+      description: |
+        The complete client-facing view of one call, **with the same structure in three places**: the snapshot entry of this endpoint, the `data` of WebSocket downlink events,
+        and the Push wake-up payload (see [push-events.md](./push-events.md)). The client therefore needs only one set of parsing and state-applying logic:
+        whether the state comes from a snapshot, WS or Push, the same function is used.
+
+        Differences from event payloads include the value range of `state`: the active snapshot by definition contains no terminal state (a 1v1 call returns only `RINGING`),
+        while a `call.end` event carries exactly the terminal state. The event sent to the initiator when a group call times out with nobody joining also carries the localized `endReason` text;
+        the event sent to the caller when a 1v1 call times out while ringing and the callee was not alerted of the incoming call also carries `calleeNotAlerted: true`. The active snapshot carries neither field.
+
+        It contains no `token` / `roomUrl`: credentials are sent only in successful HTTP responses.
+
+        Conditional fields **do not appear** when not applicable (the server never sends `null`) and are always present when applicable: a group always carries `groupId` and `members`,
+        and a group `CREATING` call always carries `creatingDeadlineAt` (the client parses them as required, and a missing field makes it drop the whole message).
+      properties:
+        callId: { type: string }
+        chatType: { $ref: '#/components/schemas/ChatType' }
+        conversationId: { type: string }
+        state: { $ref: '#/components/schemas/CallState' }
+        stateVersion: { type: integer, format: int64 }
+        isVideo: { type: boolean }
+        roomExpAt: { type: integer, format: int64 }
+        endReason:
+          type: string
+          description: Only on the call.end sent to the initiator when a group call times out with nobody joining; the value is the localized text of call_timeout_retry_tip; omitted from the active snapshot and other events, and it is not the server end reason enum
+        calleeNotAlerted:
+          type: boolean
+          description: |
+            A structured mark whose value is always `true`, without text. It appears only on the `call.end` sent to the **caller** when a 1v1 call times out while ringing (`MISSED`):
+            every device of the callee reported through [API-008] that it was not alerted, the reports carried `callerFriend: true` (the callee client judged the caller a friend),
+            and this caller -> callee pair has not had the mark within `call.notAlertedHintWindowSec` (default 24h). The client then shows its existing "no answer" text.
+            It never appears on the callee's copy, other events, the active snapshot or in any other case (`false` is never sent)
+        callerPubkey:
+          type: string
+          nullable: true
+          description: 1v1 only
+        calleePubkey:
+          type: string
+          nullable: true
+          description: 1v1 only
+        creatingDeadlineAt:
+          type: integer
+          format: int64
+          nullable: true
+          description: Group CREATING only (returned to the initiator only), always present (before room creation it is the creating deadline; after room creation it is the initiator first-join deadline)
+        ringDeadlineAt:
+          type: integer
+          format: int64
+          nullable: true
+          description: "1v1 RINGING only; = the server-decided unanswered deadline (activation + 45s) + 15s margin, on the same basis as the `ringDeadlineAt` of the create response. It is only a fallback: the client starts a local stop-ringing timer from it, and normally the call is wrapped up by the `call.end` / cancel push the server sends at that time; after expiry it only shows a missed record and never rings again"
+        groupId:
+          type: string
+          nullable: true
+          description: Group only
+        graceDeadlineAt:
+          type: integer
+          format: int64
+          nullable: true
+          description: Group EMPTY_GRACE only
+        inviteDeadlineAt:
+          type: integer
+          format: int64
+          nullable: true
+          description: Group `call.incoming` and this snapshot only, and only the not-yet-accepted invitation that belongs to the current user (the banner and `call.end` do not carry it)
+        invitedAt:
+          type: integer
+          format: int64
+          nullable: true
+          description: "Appears together with `inviteDeadlineAt`. The time of this invitation round, refreshed on every re-invitation; the client tells invitation rounds apart from it: the `inviteDeadlineAt` of an invitation made during \"nobody joined\" is capped at the overall deadline and equals the first round, so it cannot identify the round"
+        inviterPubkey: { type: string, nullable: true }
+        members:
+          type: array
+          nullable: true
+          description: Group only, always present; the current room participants and the invited members who are still ringing (`[]` in a terminal `call.end`)
+          items: { $ref: '#/components/schemas/ActiveCallMember' }
+
+    ActiveCallsData:
+      type: object
+      required: [calls]
+      properties:
+        calls:
+          type: array
+          items: { $ref: '#/components/schemas/CallSnapshot' }
+
+    ActiveCallsResponse:
+      allOf:
+        - $ref: '#/components/schemas/CommonResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              nullable: true
+              allOf:
+                - $ref: '#/components/schemas/ActiveCallsData'
